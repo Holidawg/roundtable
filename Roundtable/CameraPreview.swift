@@ -1,3 +1,5 @@
+// handle everything you see on the camera screens for spatial mode
+
 #if os(iOS)
 import AVFoundation
 import SwiftUI
@@ -58,6 +60,44 @@ final class CameraView: UIView {
     private var revision = 0
     private var overlayRevision = 0
     private let overlay = FaceOverlay()
+    private var fusion = ActiveSpeakerDetector()
+    private var attribution = CaptionAttribution()
+    private var transcription: Task<Void, Never>?
+    private let meter = MicrophoneWaveform()
+
+    private func startMeter() {
+        if meter.superview == nil {
+            meter.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(meter)
+            let preferred = meter.widthAnchor.constraint(equalToConstant: 460)
+            preferred.priority = .defaultHigh
+            NSLayoutConstraint.activate([
+                meter.centerXAnchor.constraint(equalTo: safeAreaLayoutGuide.centerXAnchor),
+                meter.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor, constant: -16),
+                meter.widthAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.widthAnchor, constant: -24),
+                preferred,
+                meter.heightAnchor.constraint(equalToConstant: 68)
+            ])
+        }
+        meter.isHidden = false
+        let (audio, input) = AsyncStream<SpeechAudio>.makeStream(bufferingPolicy: .bufferingNewest(32))
+        let captions = LiveTranscription(audio: audio) { [weak self, revision] message in
+            guard let self, self.revision == revision else { return }
+            self.overlay.caption.show(message)
+        } caption: { [weak self, revision] text, start, end in
+            guard let self, self.revision == revision else { return }
+            let source = self.attribution.source(from: start, to: end)
+            self.overlay.caption.show(text, source: source, temporary: true)
+        }
+        transcription = Task { await captions.run() }
+        camera.monitor(speech: input) { [weak self, revision] peak in
+            guard let self, self.revision == revision else { return }
+            self.meter.append(peak)
+        } voice: { [weak self, revision] voice in
+            guard let self, self.revision == revision else { return }
+            self.fusion.observe(voice)
+        }
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -67,6 +107,13 @@ final class CameraView: UIView {
     func show(_ lens: CameraLens?, completion: @escaping @MainActor (AVCaptureDevice?) -> Void) {
         guard self.lens != lens else { return }
         self.lens = lens
+        transcription?.cancel()
+        transcription = nil
+        overlay.caption.show(nil)
+        attribution = CaptionAttribution()
+        fusion = ActiveSpeakerDetector()
+        meter.reset()
+        meter.isHidden = true
         revision += 1
         overlayRevision += 1
         overlay.clear()
@@ -90,6 +137,7 @@ final class CameraView: UIView {
             guard let self, self.revision == revision else { return }
             self.lens = device.map(CameraLens.init(device:)) ?? lens
             completion(device)
+            if device != nil { self.startMeter() }
             guard let device else { return }
 
             let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: preview)
@@ -112,9 +160,16 @@ final class CameraView: UIView {
     private func trackFaces(angle: CGFloat, mirrored: Bool) {
         overlayRevision += 1
         overlay.clear()
-        camera.detect(angle: angle, mirrored: mirrored) { [weak self, overlayRevision] faces, size in
+        camera.detect(angle: angle, mirrored: mirrored) { [weak self, overlayRevision] faces, size, time in
             guard let self, self.overlayRevision == overlayRevision else { return }
-            self.overlay.display(faces, imageSize: size)
+            let scores = Dictionary(uniqueKeysWithValues: faces.map { ($0.id, $0.visual) })
+            let activities = self.fusion.evaluate(scores, at: time)
+            self.attribution.record(activities, at: time)
+            var annotated = faces
+            for index in annotated.indices {
+                annotated[index].activity = activities[faces[index].id]
+            }
+            self.overlay.display(annotated, imageSize: size)
         }
     }
 }
@@ -125,6 +180,34 @@ private nonisolated final class SpatialCameraSession: @unchecked Sendable {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "Roundtable.SpatialCamera")
     private let output = AVCaptureVideoDataOutput()
+    private let audioOutput = AVCaptureAudioDataOutput()
+
+    private func configureMicrophone() {
+        guard !session.outputs.contains(audioOutput),
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+              let microphone = AVCaptureDevice.default(for: .audio),
+              let source = try? AVCaptureDeviceInput(device: microphone),
+              session.canAddInput(source) else { return }
+        session.addInput(source)
+        guard session.canAddOutput(audioOutput) else {
+            session.removeInput(source)
+            return
+        }
+        session.addOutput(audioOutput)
+    }
+    // waveform for testing
+    private let audioQueue = DispatchQueue(label: "Roundtable.Waveform")
+    private var monitorDelegate: MicrophoneMonitor?
+
+    func monitor(speech: AsyncStream<SpeechAudio>.Continuation,
+                 _ receive: @escaping MicrophoneMonitor.Handler, voice: @escaping VoiceActivityDetector.Handler) {
+        queue.async { [self] in
+            let monitor = MicrophoneMonitor(receive: receive, voice: voice, speech: speech)
+            monitorDelegate = monitor
+            audioOutput.setSampleBufferDelegate(monitor, queue: audioQueue)
+        }
+    }
+
     private let detectionQueue = DispatchQueue(label: "Roundtable.FaceDetection")
     private var detector: FaceDetector?
     private var input: AVCaptureDeviceInput?
@@ -141,6 +224,8 @@ private nonisolated final class SpatialCameraSession: @unchecked Sendable {
             output.alwaysDiscardsLateVideoFrames = true
             session.addOutput(output)
         }
+
+        configureMicrophone()
 
         // Only one video input can be attached. Restore it if switching fails.
         let previous = input
@@ -188,6 +273,8 @@ private nonisolated final class SpatialCameraSession: @unchecked Sendable {
 
     func stop() {
         queue.async { [self] in
+            audioOutput.setSampleBufferDelegate(nil, queue: nil)
+            monitorDelegate = nil
             output.setSampleBufferDelegate(nil, queue: nil)
             detector = nil
             if session.isRunning {

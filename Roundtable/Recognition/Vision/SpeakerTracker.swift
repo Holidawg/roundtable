@@ -6,12 +6,14 @@ nonisolated struct SpeakerFace: Sendable {
     let number: Int
     let box: CGRect
     let lips: LipMeasurement
-    let state: MouthMovement.State
+    let id: UUID
+    let visual: Double
+    var activity: SpeakerActivity?
 }
 
 // Matches nearby rectangles only. No face images or biometric identifiers are retained.
 nonisolated struct SpeakerTracker {
-    private var tracks: [Int: (box: CGRect, time: Double, movement: MouthMovement)] = [:]
+    private var tracks: [Int: (box: CGRect, time: Double, movement: MouthMovement, id: UUID)] = [:]
 
     mutating func update(_ observations: [VNFaceObservation], size: CGSize, at time: Double) -> [SpeakerFace] {
         let boxes = observations.map(\.boundingBox)
@@ -58,40 +60,15 @@ nonisolated struct SpeakerTracker {
             )
             // Carry motion with the matched face, even when its display number changes.
             var movement = matches[index].flatMap { previous[$0]?.movement } ?? MouthMovement()
-            let state = movement.update(lips, at: time)
-            tracks[number] = (box, time, movement)
-            return SpeakerFace(number: number, box: box, lips: lips, state: state)
+            let face = observations[index]
+            let pose = HeadPose(box: box, angles: [face.yaw?.doubleValue, face.pitch?.doubleValue, face.roll?.doubleValue])
+            let state = movement.update(lips, pose: pose, at: time)
+            let id = matches[index].flatMap { previous[$0]?.id } ?? UUID()
+            tracks[number] = (box, time, movement, id)
+            let visual = state == .unavailable || state == .sampling ? 0 : Double(movement.smoothed)
+            return SpeakerFace(number: number, box: box, lips: lips, id: id, visual: visual)
         }
     }
 }
 
-// All mutable detection state is confined to the serial video delegate queue.
-nonisolated final class FaceDetector: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    typealias Handler = @MainActor @Sendable ([SpeakerFace], CGSize) -> Void
-    private let report: Handler
-    private var tracker = SpeakerTracker()
-    private var lastTime = -Double.infinity
-    private let request = VNDetectFaceLandmarksRequest()
-
-    init(report: @escaping Handler) {
-        self.report = report
-    }
-
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
-                       from connection: AVCaptureConnection) {
-        let time = sampleBuffer.presentationTimeStamp.seconds
-        guard time - lastTime >= 1.0 / 15, let buffer = sampleBuffer.imageBuffer else { return }
-        lastTime = time
-        let size = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
-        let faces: [SpeakerFace]
-        do {
-            try VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up).perform([request])
-            let observations = (request.results ?? []).sorted { $0.boundingBox.midX < $1.boundingBox.midX }
-            faces = tracker.update(observations, size: size, at: time)
-        } catch {
-            faces = []
-        }
-        DispatchQueue.main.async { [report] in report(faces, size) }
-    }
-}
 #endif
